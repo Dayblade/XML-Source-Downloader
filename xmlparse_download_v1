@@ -1,0 +1,153 @@
+[CmdletBinding()]
+param(
+    [string]$XmlUrl = "placeurlhere/somefile.xml",
+    [string]$OutDir = "$PSScriptRoot\Downloads",
+    [switch]$Force
+)
+
+function Get-PdfUrlsFromXmlContent {
+    param(
+        [Parameter(Mandatory=$true)][string]$XmlText
+    )
+
+    $pdfUrls = New-Object System.Collections.Generic.HashSet[string] ([StringComparer]::OrdinalIgnoreCase)
+
+    # Try to parse as XML (RSS/Atom)
+    try {
+        [xml]$xml = $XmlText
+
+        # Attempt RSS first: /rss/channel/item
+        $rssItems = $xml.SelectNodes("//rss/channel/item")
+        if ($rssItems -and $rssItems.Count -gt 0) {
+            foreach ($item in $rssItems) {
+                # link
+                $link = $item.link
+                if ($link -and ($link -match '\.pdf(\?|$)')) { $pdfUrls.Add($link) | Out-Null }
+
+                # enclosure
+                if ($item.enclosure -and $item.enclosure.url -match '\.pdf(\?|$)') {
+                    $pdfUrls.Add($item.enclosure.url) | Out-Null
+                }
+
+                # guid
+                $guid = $item.guid
+                if ($guid -and ($guid -match '\.pdf(\?|$)')) { $pdfUrls.Add([string]$guid) | Out-Null }
+
+                # description may contain links
+                $desc = [string]$item.description
+                if ($desc) {
+                    foreach ($m in [regex]::Matches($desc, 'https?://\S+?\.pdf(?:\?\S*)?', 'IgnoreCase')) {
+                        $pdfUrls.Add($m.Value) | Out-Null
+                    }
+                }
+            }
+        }
+        else {
+            # Try Atom: //feed/entry/link[@href]
+            $nsmgr = New-Object System.Xml.XmlNamespaceManager($xml.NameTable)
+            $nsmgr.AddNamespace("atom", "http://www.w3.org/2005/Atom")
+            $entries = $xml.SelectNodes("//atom:feed/atom:entry", $nsmgr)
+            if ($entries -and $entries.Count -gt 0) {
+                foreach ($entry in $entries) {
+                    $links = $entry.SelectNodes("atom:link", $nsmgr)
+                    foreach ($ln in $links) {
+                        $href = $ln.GetAttribute("href")
+                        if ($href -and ($href -match '\.pdf(\?|$)')) { $pdfUrls.Add($href) | Out-Null }
+                    }
+                }
+            }
+        }
+    }
+    catch {
+        # If we cannot parse as XML, fall back to regex over raw content
+        foreach ($m in [regex]::Matches($XmlText, 'https?://\S+?\.pdf(?:\?\S*)?', 'IgnoreCase')) {
+            $pdfUrls.Add($m.Value) | Out-Null
+        }
+    }
+
+    # As an extra safety, if we parsed XML but didn't find items, also scan raw text
+    if ($pdfUrls.Count -eq 0) {
+        foreach ($m in [regex]::Matches($XmlText, 'https?://\S+?\.pdf(?:\?\S*)?', 'IgnoreCase')) {
+            $pdfUrls.Add($m.Value) | Out-Null
+        }
+    }
+
+    return [string[]]$pdfUrls
+}
+
+function Get-SafeFileName {
+    param([Parameter(Mandatory=$true)][string]$Name)
+    $invalid = [IO.Path]::GetInvalidFileNameChars() + ':'
+    $safe = $Name
+    foreach ($ch in $invalid) { $safe = $safe -replace [regex]::Escape($ch), "_" }
+    ($safe.Trim()) -replace '_{2,}', '_'
+}
+
+# Ensure output directory exists
+New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
+
+# Fetch XML
+Write-Host "Fetching XML: $XmlUrl"
+try {
+    $resp = Invoke-WebRequest -Uri $XmlUrl -UseBasicParsing -ErrorAction Stop
+    $xmlText = $resp.Content
+}
+catch {
+    Write-Error "Failed to retrieve XML: $($_.Exception.Message)"
+    exit 1
+}
+
+# Extract PDF URLs
+$pdfUrls = Get-PdfUrlsFromXmlContent -XmlText $xmlText
+
+if (-not $pdfUrls -or $pdfUrls.Count -eq 0) {
+    Write-Warning "No PDF URLs found in the XML."
+    exit 0
+}
+
+Write-Host "Found $($pdfUrls.Count) PDF URLs."
+
+$downloaded = 0
+$skipped = 0
+$errors = @()
+
+foreach ($url in $pdfUrls) {
+    # Determine filename from URL
+    try {
+        $uri = [Uri]$url
+        $nameFromUrl = [IO.Path]::GetFileName($uri.AbsolutePath)
+        if (-not $nameFromUrl) { $nameFromUrl = "file-$(Get-Date -Format yyyyMMddHHmmssfff).pdf" }
+    } catch {
+        $nameFromUrl = "file-$(Get-Date -Format yyyyMMddHHmmssfff).pdf"
+    }
+
+    # Ensure extension is .pdf
+    if (-not $nameFromUrl.ToLower().EndsWith(".pdf")) { $nameFromUrl = "$nameFromUrl.pdf" }
+    $fileName = Get-SafeFileName -Name $nameFromUrl
+    $outPath = Join-Path $OutDir $fileName
+
+    if ((Test-Path $outPath) -and -not $Force) {
+        Write-Host "Exists, skipping: $fileName"
+        $skipped++
+        continue
+    }
+
+    try {
+        Write-Host "Downloading: $url -> $fileName"
+        Invoke-WebRequest -Uri $url -OutFile $outPath -UseBasicParsing -ErrorAction Stop
+        $downloaded++
+    }
+    catch {
+        $msg = "Failed: $url -> $fileName | $($_.Exception.Message)"
+        Write-Warning $msg
+        $errors += $msg
+    }
+}
+
+Write-Host ""
+Write-Host "Done. Downloaded: $downloaded; Skipped: $skipped; Errors: $($errors.Count)"
+if ($errors.Count -gt 0) {
+    $log = Join-Path $OutDir "download-errors-$(Get-Date -Format yyyyMMdd-HHmmss).log"
+    $errors | Out-File -FilePath $log -Encoding UTF8
+    Write-Host "Error log saved to: $log"
+}
